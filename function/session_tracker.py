@@ -87,10 +87,26 @@ def get_store_status() -> dict:
 
     if mode == "memory":
         return {"configured": True, "mode": "memory"}
-    return {
-        "configured": _valid_cosmos_endpoint(os.environ.get("COSMOS_ENDPOINT", "")),
-        "mode": "cosmos",
-    }
+    try:
+        _cosmos_settings()
+    except SessionStoreUnavailable:
+        return {"configured": False, "mode": "cosmos"}
+    return {"configured": True, "mode": "cosmos"}
+
+
+def _cosmos_settings() -> tuple[str, str, str]:
+    endpoint = os.environ.get("COSMOS_ENDPOINT", "").strip()
+    database = os.environ.get("COSMOS_DATABASE_NAME", "trifecta-db").strip()
+    container = os.environ.get("COSMOS_CONTAINER_NAME", "sessions").strip()
+    try:
+        valid = _valid_cosmos_endpoint(endpoint)
+    except ValueError:
+        valid = False
+    if not valid:
+        raise SessionStoreUnavailable("COSMOS_ENDPOINT is missing or invalid")
+    if not _RESOURCE_NAME.fullmatch(database) or not _RESOURCE_NAME.fullmatch(container):
+        raise SessionStoreUnavailable("Cosmos database or container name is invalid")
+    return endpoint, database, container
 
 
 def _valid_cosmos_endpoint(endpoint: str) -> bool:
@@ -118,15 +134,7 @@ def _get_cosmos_container():
         if time.monotonic() < _cosmos_retry_at:
             raise SessionStoreUnavailable("Cosmos DB session store is unavailable")
 
-        endpoint = os.environ.get("COSMOS_ENDPOINT", "").strip()
-        database_name = os.environ.get("COSMOS_DATABASE_NAME", "trifecta-db").strip()
-        container_name = os.environ.get("COSMOS_CONTAINER_NAME", "sessions").strip()
-        if not _valid_cosmos_endpoint(endpoint):
-            raise SessionStoreUnavailable("COSMOS_ENDPOINT is missing or invalid")
-        if not _RESOURCE_NAME.fullmatch(database_name) or not _RESOURCE_NAME.fullmatch(
-            container_name
-        ):
-            raise SessionStoreUnavailable("Cosmos database or container name is invalid")
+        endpoint, database_name, container_name = _cosmos_settings()
 
         try:
             from azure.cosmos import CosmosClient
@@ -143,7 +151,7 @@ def _get_cosmos_container():
         except Exception as exc:
             _cosmos_container = None
             _cosmos_retry_at = time.monotonic() + 5
-            logging.exception("Cosmos DB session store initialization failed")
+            logging.error("Cosmos DB session store initialization failed")
             raise SessionStoreUnavailable(
                 "Cosmos DB session store initialization failed"
             ) from exc
@@ -213,7 +221,10 @@ def _deserialize_session(item: dict, expected_session_id: str) -> dict:
         return {
             **item,
             "active_conditions": active,
-            "tool_history": list(history),
+            "tool_history": [
+                {key: entry[key] for key in ("tool", "condition", "timestamp")}
+                for entry in history
+            ],
             "call_count": call_count,
         }
     except (AttributeError, KeyError, TypeError, ValueError) as exc:
@@ -241,6 +252,9 @@ def _transition(session: dict, tool_name: str, condition: str) -> SessionTransit
     if session["call_count"] >= MAX_SESSION_CALLS:
         raise SessionLimitExceeded("Session call limit reached")
 
+    timestamp = _iso_now()
+    if datetime.fromisoformat(timestamp) < datetime.fromisoformat(session["updated_at"]):
+        raise SessionStoreUnavailable("Session clock moved backwards")
     session["active_conditions"] = hypothetical
     session["tool_history"] = (
         session["tool_history"]
@@ -248,12 +262,12 @@ def _transition(session: dict, tool_name: str, condition: str) -> SessionTransit
             {
                 "tool": tool_name,
                 "condition": condition,
-                "timestamp": _iso_now(),
+                "timestamp": timestamp,
             }
         ]
     )[-MAX_TOOL_HISTORY:]
     session["call_count"] += 1
-    session["updated_at"] = _iso_now()
+    session["updated_at"] = timestamp
     after = tuple(sorted(session["active_conditions"]))
     return SessionTransition(True, before, after, session["call_count"])
 
@@ -304,7 +318,7 @@ def _evaluate_cosmos(
                 existing = False
                 session = _new_session(session_id)
             else:
-                logging.exception("Cosmos session read failed")
+                logging.error("Cosmos session read failed")
                 raise SessionStoreUnavailable("Cosmos DB session read failed") from exc
 
         transition = _transition(session, tool_name, condition)
@@ -329,7 +343,7 @@ def _evaluate_cosmos(
         except Exception as exc:
             if _status_code(exc) in {409, 412}:
                 continue
-            logging.exception("Cosmos session write failed")
+            logging.error("Cosmos session write failed")
             raise SessionStoreUnavailable("Cosmos DB session write failed") from exc
 
     raise SessionStoreUnavailable("Session update contention limit reached")
@@ -366,7 +380,7 @@ def _get_cosmos_session(session_id: str) -> dict:
     except Exception as exc:
         if _status_code(exc) == 404:
             raise SessionNotFound(session_id) from exc
-        logging.exception("Cosmos session read failed")
+        logging.error("Cosmos session read failed")
         raise SessionStoreUnavailable("Cosmos DB session read failed") from exc
 
 

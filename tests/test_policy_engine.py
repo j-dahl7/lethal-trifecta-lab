@@ -150,6 +150,28 @@ class PolicyEngineTests(unittest.TestCase):
             result.conditions_before, ["private_data", "untrusted_content"]
         )
 
+    def test_extra_history_fields_are_never_returned_or_persisted(self):
+        evaluate("existing", "read_db")
+        doc = session_tracker._serialize_session(session_tracker._sessions["existing"])
+        doc["tool_history"][0]["unexpected"] = "private"
+        doc["_etag"] = "etag"
+        container = Mock()
+        container.read_item.return_value = doc
+        session_tracker._cosmos_container = container
+        os.environ["SESSION_STORE"] = "cosmos"
+        history = get_session_state("existing")["tool_history"]
+        self.assertEqual(set(history[0]), {"condition", "tool", "timestamp"})
+        evaluate("existing", "read_db")
+        written = container.replace_item.call_args.kwargs["body"]["tool_history"][0]
+        self.assertEqual(written, history[0])
+
+    def test_backward_clock_fails_before_recording_transition(self):
+        evaluate("clock", "read_db")
+        with patch.object(session_tracker, "_iso_now", return_value="2000-01-01T00:00:00+00:00"):
+            with self.assertRaises(SessionStoreUnavailable):
+                evaluate("clock", "process_document")
+        self.assertEqual(get_session_state("clock")["call_count"], 1)
+
     def test_incomplete_sessions_never_replaced(self):
         evaluate("existing", "read_db")
         doc = session_tracker._serialize_session(session_tracker._sessions["existing"])

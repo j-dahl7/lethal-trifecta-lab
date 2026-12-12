@@ -167,6 +167,10 @@ try {
 
 Unknown sessions return `404`. Invalid or oversized input returns `400`/`413`.
 Session/store limits return `429`/`503` with `decision: BLOCK` where applicable.
+Each worker process accepts up to four concurrent decisions. Excess requests
+receive a blocking `503` before a reservation is made. Health validates endpoint
+and storage names without querying Cosmos. The returned tool history contains
+only the registered tool name, its condition and the timestamp.
 
 ## Architecture and ownership
 
@@ -209,22 +213,28 @@ decision is not proof that the row is already queryable.
 
 ## Cleanup
 
-Preview first:
+The deployment script saves a local, Git-ignored creation ID after verifying
+the group and all nine top-level resources. Use the receipt from the intended
+deployment and verify your active subscription. Preview first.
 
 ```powershell
-./scripts/Remove-Lab.ps1 -ProjectName 'trifecta-lab' -WhatIf
+$creationId = Get-Content -Raw -LiteralPath ./.lab-trifecta-lab.creation -ErrorAction Stop
+./scripts/Remove-Lab.ps1 -ProjectName 'trifecta-lab' -CreationId $creationId -WhatIf
 ```
 
 Then remove the exact owned deployment:
 
 ```powershell
-./scripts/Remove-Lab.ps1 -ProjectName 'trifecta-lab'
+./scripts/Remove-Lab.ps1 -ProjectName 'trifecta-lab' -CreationId $creationId
 ```
 
 Cleanup verifies the active subscription, exact resource-group name, complete
 resource-group ownership identity, and ownership tags on every top-level resource
 before issuing the resource-group delete. It refuses legacy, untagged, or foreign
-resources. Do not replace it with an unverified `az group delete` command.
+resources and mixed creation IDs. It repeats the full inventory check after
+confirmation and checks for absence after a synchronous delete. Keep the receipt
+until absence is verified. A missing or stale receipt requires independent
+review of the original deployment records. Never reconstruct it from live tags.
 
 Older deployments made before ownership tags were introduced require manual
 inventory and immutable-ID verification; the cleanup script intentionally refuses

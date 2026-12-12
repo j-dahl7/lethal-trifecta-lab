@@ -24,3 +24,5 @@ credentials.json
 
 # Deployment artifacts
 *.zip
+/.lab-*.creation
+/.lab-*.creation.tmp-*

@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import os
@@ -67,15 +68,22 @@ class HttpBehaviorTests(unittest.TestCase):
         )
 
     def evaluate(self, body: bytes):
-        # The uploader is an immediate AsyncMock. Any real I/O is a test failure.
-        request = function_app.evaluate_tool_call(self.request(body))
-        try:
-            request.send(None)
-        except StopIteration as completed:
-            return completed.value
-        finally:
-            request.close()
-        self.fail("Unexpected asynchronous I/O in offline test")
+        return asyncio.run(function_app.evaluate_tool_call(self.request(body)))
+
+    def test_busy_workers_reject_before_creating_a_reservation(self):
+        with patch.object(function_app, "_capacity") as slots, patch.object(function_app, "_workers") as workers:
+            slots.acquire.return_value = False
+            response = self.evaluate(b'{"session_id":"busy","tool_name":"read_db"}')
+            self.assertEqual(response.status_code, 503)
+            workers.submit.assert_not_called()
+            self.mock_upload.assert_not_awaited()
+
+    def test_invalid_store_names_report_unavailable_without_network(self):
+        os.environ["SESSION_STORE"] = "cosmos"
+        os.environ["COSMOS_ENDPOINT"] = "https://lab.documents.azure.com/"
+        for key in ("COSMOS_DATABASE_NAME", "COSMOS_CONTAINER_NAME"):
+            with patch.dict(os.environ, {key: "bad/name"}):
+                self.assertEqual(function_app.health_check(self.request(b"")).status_code, 503)
 
     def test_invalid_and_oversized_bodies_are_rejected_before_policy(self):
         invalid = self.evaluate(b"not-json")

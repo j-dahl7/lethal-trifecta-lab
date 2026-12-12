@@ -1,9 +1,12 @@
 """Authenticated HTTP surface for the Lethal Trifecta Gate."""
 
+import asyncio
 import json
 import logging
 import os
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from threading import BoundedSemaphore
 
 import azure.functions as func
 
@@ -26,6 +29,23 @@ from validation import (
 
 # Gate and state endpoints require a host/function key. Only health is anonymous.
 app = func.FunctionApp(http_auth_level=func.AuthLevel.FUNCTION)
+
+# Limit the synchronous store to four active decisions per process. Do not
+# enqueue more work while saturated. A cancelled request may still commit.
+_workers = ThreadPoolExecutor(max_workers=4)
+_capacity = BoundedSemaphore(4)
+
+
+async def _evaluate_async(session_id: str, tool_name: str):
+    if not _capacity.acquire(blocking=False):
+        raise SessionStoreUnavailable("Decision capacity reached")
+    try:
+        pending = _workers.submit(evaluate, session_id, tool_name)
+    except RuntimeError:
+        _capacity.release()
+        raise SessionStoreUnavailable("Decision worker unavailable") from None
+    pending.add_done_callback(lambda _: _capacity.release())
+    return await asyncio.wrap_future(pending)
 
 
 def _response(payload: dict, status_code: int, extra_headers: dict | None = None):
@@ -76,7 +96,7 @@ async def evaluate_tool_call(req: func.HttpRequest) -> func.HttpResponse:
 
     # Reserve before delivery. Rolling back could invalidate a concurrent decision.
     try:
-        result = evaluate(session_id, tool_name)
+        result = await _evaluate_async(session_id, tool_name)
     except SessionLimitExceeded:
         return _response(
             {
@@ -87,7 +107,7 @@ async def evaluate_tool_call(req: func.HttpRequest) -> func.HttpResponse:
             429,
         )
     except SessionStoreUnavailable:
-        logging.exception("Authoritative session store unavailable")
+        logging.error("Authoritative session store unavailable")
         return _gate_unavailable_response(
             "Authoritative session state is unavailable; the tool call was not allowed."
         )
@@ -121,7 +141,7 @@ def get_session(req: func.HttpRequest) -> func.HttpResponse:
     except SessionNotFound:
         return _response({"error": "Session not found"}, 404)
     except SessionStoreUnavailable:
-        logging.exception("Authoritative session store unavailable")
+        logging.error("Authoritative session store unavailable")
         return _gate_unavailable_response("Authoritative session state is unavailable.")
 
 
