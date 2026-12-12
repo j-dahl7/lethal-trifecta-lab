@@ -11,6 +11,9 @@ import logging
 import os
 import re
 import threading
+import time
+
+from tool_registry import get_tool_conditions
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
@@ -47,7 +50,7 @@ class SessionTransition:
 
 
 _cosmos_container = None
-_cosmos_initialized = False
+_cosmos_retry_at = 0.0
 _cosmos_init_lock = threading.Lock()
 _memory_lock = threading.RLock()
 _sessions: dict[str, dict] = {}
@@ -106,29 +109,23 @@ def _valid_cosmos_endpoint(endpoint: str) -> bool:
 
 def _get_cosmos_container():
     """Initialize the Cosmos container client or fail closed."""
-    global _cosmos_container, _cosmos_initialized
-
-    if _cosmos_initialized:
-        if _cosmos_container is None:
-            raise SessionStoreUnavailable("Cosmos DB session store is unavailable")
-        return _cosmos_container
+    global _cosmos_container, _cosmos_retry_at
 
     with _cosmos_init_lock:
-        if _cosmos_initialized:
-            if _cosmos_container is None:
-                raise SessionStoreUnavailable("Cosmos DB session store is unavailable")
+        if _cosmos_container is not None:
             return _cosmos_container
+        # One attempt per interval, even with concurrent requests.
+        if time.monotonic() < _cosmos_retry_at:
+            raise SessionStoreUnavailable("Cosmos DB session store is unavailable")
 
         endpoint = os.environ.get("COSMOS_ENDPOINT", "").strip()
         database_name = os.environ.get("COSMOS_DATABASE_NAME", "trifecta-db").strip()
         container_name = os.environ.get("COSMOS_CONTAINER_NAME", "sessions").strip()
         if not _valid_cosmos_endpoint(endpoint):
-            _cosmos_initialized = True
             raise SessionStoreUnavailable("COSMOS_ENDPOINT is missing or invalid")
         if not _RESOURCE_NAME.fullmatch(database_name) or not _RESOURCE_NAME.fullmatch(
             container_name
         ):
-            _cosmos_initialized = True
             raise SessionStoreUnavailable("Cosmos database or container name is invalid")
 
         try:
@@ -141,12 +138,11 @@ def _get_cosmos_container():
             client = CosmosClient(endpoint, credential=credential)
             database = client.get_database_client(database_name)
             _cosmos_container = database.get_container_client(container_name)
-            _cosmos_initialized = True
             logging.info("Cosmos DB session store client initialized")
             return _cosmos_container
         except Exception as exc:
             _cosmos_container = None
-            _cosmos_initialized = True
+            _cosmos_retry_at = time.monotonic() + 5
             logging.exception("Cosmos DB session store initialization failed")
             raise SessionStoreUnavailable(
                 "Cosmos DB session store initialization failed"
@@ -177,35 +173,50 @@ def _deserialize_session(item: dict, expected_session_id: str) -> dict:
             "session_id"
         ) != expected_session_id:
             raise ValueError("session identity mismatch")
-        active = set(item.get("active_conditions", []))
-        if not active.issubset(ALL_CONDITIONS):
-            raise ValueError("unknown active condition")
-        history = item.get("tool_history", [])
-        call_count = item.get("call_count", 0)
-        if not isinstance(history, list) or len(history) > MAX_TOOL_HISTORY:
-            raise ValueError("invalid tool history")
-        for entry in history:
-            if (
-                not isinstance(entry, dict)
-                or not isinstance(entry.get("tool"), str)
-                or len(entry["tool"]) > 64
-                or entry.get("condition") not in ALL_CONDITIONS
-                or not isinstance(entry.get("timestamp"), str)
-                or len(entry["timestamp"]) > 64
-            ):
-                raise ValueError("invalid tool history entry")
-        if not isinstance(call_count, int) or call_count < 0:
+        if type(item["schema_version"]) is not int or item["schema_version"] != 1:
+            raise ValueError("unsupported schema")
+        raw = item["active_conditions"]
+        active = set(raw)
+        if (not isinstance(raw, list) or len(raw) != len(active)
+                or not active < ALL_CONDITIONS):
+            raise ValueError("invalid active conditions")
+        history = item["tool_history"]
+        call_count = item["call_count"]
+        if type(call_count) is not int or not 1 <= call_count <= MAX_SESSION_CALLS:
             raise ValueError("invalid call count")
-        for field in ("created_at", "updated_at"):
-            if not isinstance(item.get(field), str) or len(item[field]) > 64:
-                raise ValueError(f"invalid {field}")
+        if not isinstance(history, list) or len(history) != min(call_count, MAX_TOOL_HISTORY):
+            raise ValueError("invalid tool history")
+
+        def instant(value):
+            if not isinstance(value, str) or len(value) > 64:
+                raise ValueError("invalid timestamp")
+            stamp = datetime.fromisoformat(value)
+            if stamp.tzinfo is None:
+                raise ValueError("missing timezone")
+            return stamp
+
+        previous = instant(item["created_at"])
+        updated = instant(item["updated_at"])
+        seen = set()
+        tools = get_tool_conditions()
+        for entry in history:
+            if (not isinstance(entry, dict) or entry["condition"] not in active
+                    or tools.get(entry["tool"]) != entry["condition"]):
+                raise ValueError("invalid tool history entry")
+            stamp = instant(entry["timestamp"])
+            if not previous <= stamp <= updated:
+                raise ValueError("invalid event chronology")
+            previous = stamp
+            seen.add(entry["condition"])
+        if call_count <= MAX_TOOL_HISTORY and seen != active:
+            raise ValueError("inconsistent condition history")
         return {
             **item,
             "active_conditions": active,
             "tool_history": list(history),
             "call_count": call_count,
         }
-    except (AttributeError, TypeError, ValueError) as exc:
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
         raise SessionStoreUnavailable("Session document failed validation") from exc
 
 
@@ -285,6 +296,8 @@ def _evaluate_cosmos(
         existing = True
         try:
             item = container.read_item(item=session_id, partition_key=session_id)
+            if not isinstance(item.get("_etag"), str) or not item["_etag"].strip() or item["_etag"].strip() == "*":
+                raise SessionStoreUnavailable("Missing or invalid session ETag")
             session = _deserialize_session(item, session_id)
         except Exception as exc:
             if _status_code(exc) == 404:
@@ -307,7 +320,7 @@ def _evaluate_cosmos(
                     item=session_id,
                     body=document,
                     partition_key=session_id,
-                    etag=item.get("_etag"),
+                    etag=item["_etag"],
                     match_condition=MatchConditions.IfNotModified,
                 )
             else:
@@ -381,9 +394,9 @@ def get_session_state(session_id: str) -> dict:
 
 def _reset_state_for_tests() -> None:
     """Reset module state for deterministic unit tests."""
-    global _cosmos_container, _cosmos_initialized
+    global _cosmos_container, _cosmos_retry_at
     with _memory_lock:
         _sessions.clear()
     with _cosmos_init_lock:
         _cosmos_container = None
-        _cosmos_initialized = False
+        _cosmos_retry_at = 0.0

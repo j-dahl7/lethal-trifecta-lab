@@ -47,6 +47,13 @@ The gate fails closed:
 - request bodies, identifiers, session counts, histories, retries, and local
   test-store cardinality are bounded.
 
+An allowed policy decision reserves its condition and increments the call
+count before audit delivery. A required audit failure blocks execution with
+HTTP 503 and retains that reservation. Retrying the request consumes another
+call if the policy still permits it. A reservation does not prove execution.
+Only explicit true and false values are accepted for AUDIT_REQUIRED.
+Initialization failures are retried on demand after a five-second cooldown.
+
 ## Prerequisites
 
 - Azure CLI authenticated to the intended tenant and subscription
@@ -57,15 +64,20 @@ The gate fails closed:
 - **Role Based Access Control Administrator** (or narrowly equivalent delegated
   role-assignment permission) for the lab's scoped role assignments
 
-Owner is not required. No Graph permissions or Entra directory role is required.
+The deployer uses `az ad signed-in-user show` to read the signed-in user's
+object ID. Use a user login with access to that profile. The script requests
+no additional directory role or application-wide directory permissions.
 The deployer receives Key Vault Secrets Officer on only the lab vault and Cosmos
 data contributor on only the synthetic `employees` container. The Function
 managed identity receives Cosmos data contributor on only `sessions` and
-Monitoring Metrics Publisher on only the lab DCR.
+Monitoring Metrics Publisher on the lab DCR. It also receives Storage Blob Data
+Owner across the dedicated Function storage account.
 
 ## Local validation first
 
 ```powershell
+# In a disposable Python 3.11 virtual environment
+python -m pip install --require-hashes --requirement function/requirements.lock
 python -m unittest discover -s tests -v
 python -m compileall -q function
 
@@ -106,56 +118,44 @@ The orchestrator:
 4. configures managed-identity Cosmos access and required audit settings;
 5. publishes Function code and fails if both publication paths fail;
 6. idempotently seeds six synthetic records using an Entra data-plane token;
-7. obtains or generates a host key in memory and runs authenticated smoke tests.
+7. reads an existing service-generated host key in memory and runs authenticated smoke tests.
 
 Any failed required step stops deployment and reports that Azure may contain a
-partial deployment. `-CleanupOnFailure` is an explicit destructive opt-in; it
-still runs the ownership checks in `Remove-Lab.ps1` before deletion.
+partial deployment. New deployments refuse existing groups. Explicit
+`-UpdateExisting` requires a complete lab inventory in the expected region.
+The destructive `-CleanupOnFailure` option applies only to a fresh deployment
+after all nine ARM resources are verified with the same provisioning marker.
+Earlier failures and legacy inventories require manual review. Ensure exclusive
+access during deployment and cleanup. ARM checks and writes are separate.
 
 Use `-SkipFunctionDeploy`, `-SkipSeed`, or `-SkipTest` only deliberately. Skipped
 steps are reported and are never described as completed.
 
 ## Use the authenticated API
 
-Health is the sole anonymous route. Retrieve a host key without printing it:
+Health is the sole anonymous route. The client checks the deployment
+inventory and resolves the Function App's default host before sending a key.
+Replace the placeholders with the verified deployment outputs. Keep keys
+out of command arguments, logs and shell transcripts.
 
 ```powershell
-$functionKeyText = az functionapp keys list `
-  --name '<function-app-name>' `
-  --resource-group 'trifecta-lab-rg' `
-  --query 'functionKeys.default' `
-  --output tsv
-$functionKey = ConvertTo-SecureString $functionKeyText -AsPlainText -Force
-Remove-Variable functionKeyText
-```
-
-Run the live defense demo:
-
-```powershell
-./scripts/Defense-Demo.ps1 `
-  -FunctionAppUrl 'https://<function-app-name>.azurewebsites.net' `
-  -FunctionKey $functionKey
-```
-
-Or call the gate directly with the key header:
-
-```powershell
-$keyPointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($functionKey)
+$subscription = '<subscription-id>'
+$project = 'trifecta-lab'
+$app = '<function-app-name>'
+$url = 'https://<default-host-from-deployment>'
+$keys = az functionapp keys list --name $app --resource-group "$project-rg" --subscription $subscription --output json | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0) { throw 'Host key lookup failed.' }
+$value = $keys.functionKeys.'lab-client'
+if (-not $value) { $value = $keys.functionKeys.default }
+if (-not $value) { throw 'No lab-client or default key available.' }
+$key = ConvertTo-SecureString $value -AsPlainText -Force
+Remove-Variable keys, value
+$session = "demo-$([guid]::NewGuid())"
+Write-Host "Use this audit session ID $session"
 try {
-  $plainKey = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($keyPointer)
-  $headers = @{ 'x-functions-key' = $plainKey }
-  Invoke-RestMethod `
-    -Uri 'https://<function-app-name>.azurewebsites.net/api/evaluate' `
-    -Method Post `
-    -Headers $headers `
-    -ContentType 'application/json' `
-    -Body '{"session_id":"session-123","tool_name":"read_db"}'
-}
-finally {
-  [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($keyPointer)
-  $headers['x-functions-key'] = $null
-  Remove-Variable plainKey, headers -ErrorAction SilentlyContinue
-}
+  ./scripts/Defense-Demo.ps1 -ProjectName $project -SubscriptionId $subscription `
+    -FunctionAppUrl $url -FunctionKey $key -SessionId $session
+} finally { $key.Dispose() }
 ```
 
 | Route | Auth | Purpose |
@@ -199,7 +199,7 @@ After an authenticated defense demo, query:
 
 ```kql
 TrifectaAudit_CL
-| where TimeGenerated > ago(1h)
+| where TimeGenerated > ago(1h) and SessionId == "<demo-session-id>"
 | project TimeGenerated, SessionId, ToolName, Condition, Decision
 | order by TimeGenerated asc
 ```

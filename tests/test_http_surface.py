@@ -1,4 +1,3 @@
-import asyncio
 import json
 import logging
 import os
@@ -42,6 +41,9 @@ class FunctionMetadataTests(unittest.TestCase):
 class HttpBehaviorTests(unittest.TestCase):
     def setUp(self):
         logging.disable(logging.CRITICAL)
+        uploader = patch.object(function_app, "log_gate_decision", new=AsyncMock(return_value=True))
+        self.mock_upload = uploader.start()
+        self.addCleanup(uploader.stop)
         self.original_environment = os.environ.copy()
         os.environ["SESSION_STORE"] = "memory"
         os.environ["ALLOW_IN_MEMORY_SESSION_STORE"] = "true"
@@ -65,7 +67,15 @@ class HttpBehaviorTests(unittest.TestCase):
         )
 
     def evaluate(self, body: bytes):
-        return asyncio.run(function_app.evaluate_tool_call(self.request(body)))
+        # The uploader is an immediate AsyncMock. Any real I/O is a test failure.
+        request = function_app.evaluate_tool_call(self.request(body))
+        try:
+            request.send(None)
+        except StopIteration as completed:
+            return completed.value
+        finally:
+            request.close()
+        self.fail("Unexpected asynchronous I/O in offline test")
 
     def test_invalid_and_oversized_bodies_are_rejected_before_policy(self):
         invalid = self.evaluate(b"not-json")
@@ -110,6 +120,21 @@ class HttpBehaviorTests(unittest.TestCase):
         body = json.loads(response.get_body())
         self.assertEqual(response.status_code, 503)
         self.assertEqual(body["decision"], "BLOCK")
+
+        state = session_tracker.get_session_state("audit-required")
+        self.assertEqual(state["active_conditions"], ["private_data"])
+        self.assertEqual(state["call_count"], 1)
+        retry = self.evaluate(b'{"session_id":"audit-required","tool_name":"read_db"}')
+        self.assertEqual(retry.status_code, 200)
+        self.assertEqual(session_tracker.get_session_state("audit-required")["call_count"], 2)
+
+    def test_bad_audit_setting_fails_before_reservation(self):
+        os.environ["AUDIT_REQUIRED"] = "typo"
+        self.assertEqual(function_app.health_check(self.request(b"")).status_code, 503)
+        self.assertEqual(self.evaluate(b'{"session_id":"bad","tool_name":"read_db"}').status_code, 503)
+        with self.assertRaises(session_tracker.SessionNotFound):
+            session_tracker.get_session_state("bad")
+        self.mock_upload.assert_not_awaited()
 
 
 if __name__ == "__main__":

@@ -51,6 +51,11 @@ def _gate_unavailable_response(message: str):
     )
 
 
+def _audit_required() -> bool | None:
+    value = os.environ.get("AUDIT_REQUIRED", "true").strip().lower()
+    return {"true": True, "false": False}.get(value)
+
+
 @app.route(route="api/evaluate", methods=["POST"])
 async def evaluate_tool_call(req: func.HttpRequest) -> func.HttpResponse:
     """Evaluate one bounded, registered tool call against the gate."""
@@ -65,6 +70,11 @@ async def evaluate_tool_call(req: func.HttpRequest) -> func.HttpResponse:
     except RequestValidationError as exc:
         return _response({"error": str(exc)}, 400)
 
+    audit_required = _audit_required()
+    if audit_required is None:
+        return _gate_unavailable_response("Invalid audit policy configuration.")
+
+    # Reserve before delivery. Rolling back could invalidate a concurrent decision.
     try:
         result = evaluate(session_id, tool_name)
     except SessionLimitExceeded:
@@ -91,7 +101,6 @@ async def evaluate_tool_call(req: func.HttpRequest) -> func.HttpResponse:
         conditions_before=result.conditions_before,
         conditions_after=result.conditions_after,
     )
-    audit_required = os.environ.get("AUDIT_REQUIRED", "true").lower() == "true"
     if not audit_ok and audit_required and result.decision == "ALLOW":
         return _gate_unavailable_response(
             "Required audit logging is unavailable; the tool call was not allowed."
@@ -130,9 +139,9 @@ def list_tools(req: func.HttpRequest) -> func.HttpResponse:
 def health_check(req: func.HttpRequest) -> func.HttpResponse:
     """Return configuration readiness without disclosing endpoints or secrets."""
     store = get_store_status()
-    audit_required = os.environ.get("AUDIT_REQUIRED", "true").lower() == "true"
-    audit_ready = audit_is_configured()
-    ready = store["configured"] and (audit_ready or not audit_required)
+    audit_required = _audit_required()
+    ready = (store["configured"] and audit_required is not None
+             and (not audit_required or audit_is_configured()))
     return _response(
         {
             "status": "healthy" if ready else "not_ready",

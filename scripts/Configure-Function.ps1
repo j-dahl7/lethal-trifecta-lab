@@ -55,5 +55,6 @@ az functionapp config appsettings set `
     --settings $settings `
     --output none `
     --only-show-errors
+if ($LASTEXITCODE -ne 0) { throw 'Azure CLI operation failed.' }
 
 Write-Host "Function App configured without Cosmos account keys." -ForegroundColor Green

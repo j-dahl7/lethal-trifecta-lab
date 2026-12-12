@@ -5,6 +5,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
+from unittest.mock import Mock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -120,7 +121,11 @@ class PolicyEngineTests(unittest.TestCase):
                     "id": item,
                     "session_id": item,
                     "active_conditions": list(self.active),
-                    "tool_history": [],
+                    "tool_history": [
+                        {"condition": condition, "tool": tool,
+                         "timestamp": "2026-07-25T00:00:00+00:00"}
+                        for condition, tool in zip(self.active, ["read_db", "process_document"])
+                    ],
                     "created_at": "2026-07-25T00:00:00+00:00",
                     "updated_at": "2026-07-25T00:00:00+00:00",
                     "call_count": len(self.active),
@@ -138,13 +143,45 @@ class PolicyEngineTests(unittest.TestCase):
         os.environ["SESSION_STORE"] = "cosmos"
         os.environ["COSMOS_ENDPOINT"] = "https://lab.documents.azure.com/"
         session_tracker._cosmos_container = container
-        session_tracker._cosmos_initialized = True
         result = evaluate("cosmos-race", "send_http")
         self.assertEqual(result.decision, "BLOCK")
         self.assertEqual(container.replace_calls, 1)
         self.assertEqual(
             result.conditions_before, ["private_data", "untrusted_content"]
         )
+
+    def test_incomplete_sessions_never_replaced(self):
+        evaluate("existing", "read_db")
+        doc = session_tracker._serialize_session(session_tracker._sessions["existing"])
+        doc["_etag"] = "etag"
+        container = Mock()
+        session_tracker._cosmos_container = container
+        os.environ["SESSION_STORE"] = "cosmos"
+        cases = [{k: v for k, v in doc.items() if k != field} for field in doc]
+        for field, value in (("_etag", "*"), ("_etag", ""), ("call_count", True),
+                             ("schema_version", 2), ("active_conditions", []),
+                             ("tool_history", []), ("updated_at", "yesterday")):
+            cases.append({**doc, field: value})
+        for invalid in cases:
+            container.read_item.return_value = invalid
+            with self.assertRaises(SessionStoreUnavailable):
+                evaluate("existing", "process_document")
+        container.replace_item.assert_not_called()
+        container.create_item.assert_not_called()
+
+    def test_temporary_failure_retries_after_cooldown(self):
+        os.environ["COSMOS_ENDPOINT"] = "https://lab.documents.azure.com/"
+        client = Mock()
+        with patch("azure.cosmos.CosmosClient", side_effect=[RuntimeError(), client]) as ctor, \
+             patch("azure.identity.DefaultAzureCredential"), \
+             patch.object(session_tracker.time, "monotonic", return_value=10) as clock:
+            for _ in range(2):
+                with self.assertRaises(SessionStoreUnavailable):
+                    session_tracker._get_cosmos_container()
+            self.assertEqual(ctor.call_count, 1)
+            clock.return_value = 16
+            self.assertIsNotNone(session_tracker._get_cosmos_container())
+            self.assertEqual(ctor.call_count, 2)
 
     def test_memory_store_requires_explicit_test_opt_in(self):
         os.environ.pop("ALLOW_IN_MEMORY_SESSION_STORE", None)

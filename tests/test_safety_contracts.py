@@ -46,9 +46,16 @@ class SafetyContractTests(unittest.TestCase):
     def test_cleanup_requires_ownership_preflight_and_whatif(self):
         cleanup = self.read("scripts/Remove-Lab.ps1")
         self.assertIn("SupportsShouldProcess", cleanup)
-        self.assertIn("$group.tags.'nlzt-owner' -ceq $OwnerMarker", cleanup)
-        self.assertIn("$foreignResources.Count -gt 0", cleanup)
-        self.assertLess(cleanup.index("$groupOwned"), cleanup.index("az @arguments"))
+        checks = self.read("scripts/LabIdentity.ps1")
+        self.assertIn("$tags.'nlzt-owner' -cne 'lethal-trifecta-lab'", checks)
+        self.assertIn("$expected.Remove($type)", checks)
+        self.assertEqual(cleanup.count("Get-LabInventory"), 2)
+        self.assertLess(cleanup.rindex("Get-LabInventory"), cleanup.index("az @arguments"))
+        for script in ("Test-Lab", "Defense-Demo"):
+            client = self.read(f"scripts/{script}.ps1")
+            self.assertLess(client.index("Assert-LabOrigin"), client.index("SecureStringToBSTR"))
+            self.assertNotRegex(client, r"Invoke-(WebRequest|RestMethod) (?!-MaximumRedirection 0)")
+        self.assertNotIn("--key-value", self.read("scripts/Deploy-Lab.ps1"))
 
     def test_deployment_is_fail_fast_and_does_not_store_cosmos_keys(self):
         deploy = self.read("scripts/Deploy-Lab.ps1")

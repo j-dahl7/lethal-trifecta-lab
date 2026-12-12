@@ -43,6 +43,8 @@ param(
     [switch]$SkipTest,
 
     [Parameter()]
+    [switch]$UpdateExisting,
+
     [switch]$CleanupOnFailure
 )
 
@@ -51,7 +53,10 @@ $PSNativeCommandUseErrorActionPreference = $true
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $LabRoot = Split-Path -Parent $ScriptDir
 $OwnerMarker = 'lethal-trifecta-lab'
-$deploymentStarted = $false
+$creationVerified = $false
+$creationId = [guid]::NewGuid().ToString('N')
+if ($UpdateExisting -and $CleanupOnFailure) { throw 'Automatic cleanup is unavailable for updates.' }
+if ($SkipFunctionDeploy -and -not $UpdateExisting) { throw 'Skipping publication requires an existing lab.' }
 $config = @{}
 
 function Invoke-AzRestPutJson {
@@ -73,6 +78,7 @@ function Invoke-AzRestPutJson {
             --body "@$($bodyFile.FullName)" `
             --output $(if ($PassThru) { 'json' } else { 'none' }) `
             --only-show-errors
+        if ($LASTEXITCODE -ne 0) { throw "Azure PUT failed for $Uri" }
         if ($PassThru) {
             if (-not $result) { throw "Azure returned no body for PUT $Uri" }
             return $result | ConvertFrom-Json -Depth 100
@@ -83,7 +89,7 @@ function Invoke-AzRestPutJson {
     }
 }
 
-function Get-OrCreateFunctionKey {
+function Get-LabFunctionKey {
     param(
         [Parameter(Mandatory)][string]$FunctionAppName,
         [Parameter(Mandatory)][string]$ResourceGroupName
@@ -93,23 +99,12 @@ function Get-OrCreateFunctionKey {
         --resource-group $ResourceGroupName `
         --output json `
         --only-show-errors | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0) { throw 'Host key read failed.' }
     $plainKey = $keys.functionKeys.'lab-client'
     if (-not $plainKey) {
         $plainKey = $keys.functionKeys.default
     }
-    if (-not $plainKey) {
-        $bytes = [byte[]]::new(32)
-        [System.Security.Cryptography.RandomNumberGenerator]::Fill($bytes)
-        $plainKey = [Convert]::ToBase64String($bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
-        az functionapp keys set `
-            --name $FunctionAppName `
-            --resource-group $ResourceGroupName `
-            --key-name 'lab-client' `
-            --key-value $plainKey `
-            --output none `
-            --only-show-errors
-    }
-    if (-not $plainKey) { throw 'Function App did not return or accept a host key.' }
+    if (-not $plainKey) { throw 'No service-generated lab-client or default key is available.' }
     try {
         return ConvertTo-SecureString -String $plainKey -AsPlainText -Force
     }
@@ -165,6 +160,7 @@ function Publish-FunctionCode {
             --build-remote true `
             --output none `
             --only-show-errors
+        if ($LASTEXITCODE -ne 0) { throw 'Zip deployment failed.' }
     }
     finally {
         Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
@@ -183,18 +179,21 @@ Write-Host "Location: $Location"
 
 try {
     $azVersion = az version --output json --only-show-errors | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0) { throw 'Azure CLI preflight failed.' }
     $account = az account show --output json --only-show-errors | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0) { throw 'Azure CLI preflight failed.' }
     $deployerPrincipalId = az ad signed-in-user show --query id --output tsv --only-show-errors
+    if ($LASTEXITCODE -ne 0) { throw 'Azure CLI preflight failed.' }
     if (-not $azVersion -or -not $account.id -or -not $deployerPrincipalId) {
         throw 'Azure CLI login or signed-in user discovery failed.'
     }
     Write-Host "Subscription: $($account.name) ($($account.id))" -ForegroundColor Green
 
     Write-Host "`nStep 1/7: Deploying owned Azure resources..." -ForegroundColor Cyan
-    $deploymentStarted = $true
     $deploymentOutput = & (Join-Path $ScriptDir 'Deploy-Azure.ps1') `
         -ProjectName $ProjectName `
         -Location $Location `
+        -UpdateExisting:$UpdateExisting -CreationId $creationId -SubscriptionId $account.id `
         -DeployerPrincipalId $deployerPrincipalId
 
     foreach ($line in @($deploymentOutput | Where-Object { $_ -match '^[A-Z_]+=' })) {
@@ -220,6 +219,7 @@ try {
         environment = 'lab'
         purpose = 'lethal-trifecta-demo'
         'nlzt-owner' = $OwnerMarker
+        'nlzt-creation' = $creationId
     }
 
     Write-Host "`nStep 2/7: Creating audit table and Data Collection Rule..." -ForegroundColor Cyan
@@ -271,6 +271,10 @@ try {
     }
     $dcrUri = "https://management.azure.com/subscriptions/$subscriptionId/resourceGroups/$rgName/providers/Microsoft.Insights/dataCollectionRules/$ProjectName-dcr?api-version=2022-06-01"
     $dcrResult = Invoke-AzRestPutJson -Uri $dcrUri -Body $dcrBody -PassThru
+    . (Join-Path $PSScriptRoot 'LabIdentity.ps1')
+    $deployedLab = Get-LabInventory $ProjectName $subscriptionId $creationId
+    if ($deployedLab.AppName -cne $config['FUNCTION_APP_NAME']) { throw 'Unexpected app identity.' }
+    $creationVerified = -not $UpdateExisting
     $dcrRuleId = $dcrResult.properties.immutableId
     if ($dcrRuleId -notmatch '^dcr-[A-Za-z0-9-]{8,128}$') {
         throw 'Data Collection Rule returned an invalid immutable ID.'
@@ -310,11 +314,12 @@ try {
 
     if (-not $SkipTest) {
         Write-Host "`nStep 7/7: Running authenticated smoke tests..." -ForegroundColor Cyan
-        $functionKey = Get-OrCreateFunctionKey `
+        $functionKey = Get-LabFunctionKey `
             -FunctionAppName $config['FUNCTION_APP_NAME'] `
             -ResourceGroupName $rgName
         try {
             & (Join-Path $ScriptDir 'Test-Lab.ps1') `
+                -ProjectName $ProjectName -SubscriptionId $subscriptionId `
                 -FunctionAppUrl $config['FUNCTION_APP_URL'] `
                 -FunctionKey $functionKey
         }
@@ -333,15 +338,15 @@ try {
 catch {
     Write-Host "`nDeployment failed: $($_.Exception.Message)" -ForegroundColor Red
     Write-Host 'Azure does not automatically roll back every successfully provisioned resource.' -ForegroundColor Yellow
-    if ($deploymentStarted) {
+    if ($creationVerified) {
         Write-Host "Inspect or preview cleanup with: ./scripts/Remove-Lab.ps1 -ProjectName '$ProjectName' -WhatIf" -ForegroundColor Yellow
     }
-    if ($CleanupOnFailure -and $deploymentStarted) {
+    if ($CleanupOnFailure -and $creationVerified -and -not $UpdateExisting) {
         Write-Host 'CleanupOnFailure was requested; validating ownership before cleanup.' -ForegroundColor Yellow
         $cleanupSubscriptionId = if ($config['SUBSCRIPTION_ID']) { $config['SUBSCRIPTION_ID'] } else { $account.id }
         & (Join-Path $ScriptDir 'Remove-Lab.ps1') `
             -ProjectName $ProjectName `
-            -SubscriptionId $cleanupSubscriptionId `
+            -CreationId $creationId -SubscriptionId $cleanupSubscriptionId `
             -Confirm:$false
     }
     throw

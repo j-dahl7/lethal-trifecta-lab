@@ -15,32 +15,56 @@ class PowerShellSafetyTests(unittest.TestCase):
         harness = textwrap.dedent(
             r"""
             $ErrorActionPreference = 'Stop'
-            $global:foreign = $false
+            $global:scenario = 'owned'
             $global:deletes = @()
+            $global:deployments = 0
+            $global:sub = '11111111-1111-1111-1111-111111111111'
+            $global:base = "/subscriptions/$global:sub/resourceGroups/trifecta-lab-rg"
+            $global:tags = @{'nlzt-owner'='lethal-trifecta-lab';project='trifecta-lab';environment='lab';purpose='lethal-trifecta-demo'}
             function global:az {
+                $global:LASTEXITCODE = 0
                 $request = $args -join ' '
+                if ($request -match '^version') { '{"version":"mock"}'; return }
+                if ($request -match '^ad signed-in-user') { $global:sub; return }
                 if ($request -match '^account show') {
-                    '{"id":"11111111-1111-1111-1111-111111111111","name":"Lab Subscription"}'
-                    return
+                    @{id=$global:sub;name='Lab'} | ConvertTo-Json; return
                 }
                 if ($request -match '^group exists') { 'true'; return }
                 if ($request -match '^group show') {
-                    '{"name":"trifecta-lab-rg","tags":{"nlzt-owner":"lethal-trifecta-lab","project":"trifecta-lab","environment":"lab","purpose":"lethal-trifecta-demo"}}'
+                    @{id=$global:base;name='trifecta-lab-rg';tags=$global:tags;location='eastus'} | ConvertTo-Json
                     return
                 }
                 if ($request -match '^resource list') {
-                    if ($global:foreign) {
-                        '[{"id":"/subscriptions/sub/resourceGroups/trifecta-lab-rg/providers/Example/widgets/foreign","type":"Example/widgets","tags":{"project":"someone-else"}}]'
-                    } else {
-                        '[{"id":"/subscriptions/sub/resourceGroups/trifecta-lab-rg/providers/Example/widgets/owned","type":"Example/widgets","tags":{"nlzt-owner":"lethal-trifecta-lab","project":"trifecta-lab"}}]'
+                    $pairs = @{
+                        'Microsoft.DocumentDB/databaseAccounts'='trifecta-lab-cosmos-abc123'
+                        'Microsoft.KeyVault/vaults'='trifecta-lab-kv-abc123'
+                        'Microsoft.Storage/storageAccounts'='trifectalabfnabc123'
+                        'Microsoft.Web/serverfarms'='trifecta-lab-plan'
+                        'Microsoft.Web/sites'='trifecta-lab-gate-abc123'
+                        'Microsoft.Insights/components'='trifecta-lab-insights'
+                        'Microsoft.OperationalInsights/workspaces'='trifecta-lab-logs'
+                        'Microsoft.Insights/dataCollectionEndpoints'='trifecta-lab-dce'
+                        'Microsoft.Insights/dataCollectionRules'='trifecta-lab-dcr'
                     }
+                    $items = @(foreach ($type in $pairs.Keys) {
+                        @{id="$global:base/providers/$type/$($pairs[$type])";type=$type;name=$pairs[$type];tags=$global:tags.Clone()}
+                    })
+                    switch ($global:scenario) {
+                        foreign { $items[0].id += '-foreign' }
+                        partial { $items[0].tags.Remove('purpose') }
+                        duplicate { $items[0] = $items[1] }
+                        missing { $items = $items[1..8] }
+                    }
+                    ConvertTo-Json -InputObject $items -Depth 5
                     return
                 }
-                if ($request -match '^group delete') {
-                    $global:deletes += $request
+                if ($request -match '^deployment sub create') {
+                    $global:deployments++
+                    $global:LASTEXITCODE = 1
                     return
                 }
-                throw "Unexpected mocked az call: $request"
+                if ($request -match '^group delete') { $global:deletes += $request; return }
+                throw "Unexpected mock call $request"
             }
 
             $preview = & $env:REMOVE_LAB_SCRIPT -ProjectName 'trifecta-lab' -WhatIf 6>&1 | Out-String
@@ -49,19 +73,23 @@ class PowerShellSafetyTests(unittest.TestCase):
             }
             if ($global:deletes.Count -ne 0) { throw 'WhatIf issued a group delete' }
 
-            $global:foreign = $true
-            $collision = ''
-            try {
-                $null = & $env:REMOVE_LAB_SCRIPT -ProjectName 'trifecta-lab' -Confirm:$false 6>&1
-            } catch {
-                $collision = $_.Exception.Message
+            foreach ($case in 'foreign','partial','duplicate','missing') {
+                $global:scenario = $case
+                $blocked = $false
+                try { & $env:REMOVE_LAB_SCRIPT -Confirm:$false } catch { $blocked = $true }
+                if (-not $blocked -or $global:deletes.Count) { throw "Unsafe cleanup for $case" }
+                try { & $env:DEPLOY_LAB_SCRIPT -UpdateExisting } catch {}
+                if ($global:deployments) { throw "Updated invalid inventory $case" }
             }
-            if ($collision -notmatch 'unowned or foreign top-level resources') {
-                throw "Foreign collision was not rejected: $collision"
-            }
-            if ($global:deletes.Count -ne 0) { throw 'Foreign collision issued a delete' }
-
-            $global:foreign = $false
+            $global:scenario = 'owned'
+            try { & $env:DEPLOY_LAB_SCRIPT -CleanupOnFailure } catch {}
+            try { & $env:DEPLOY_LAB_SCRIPT -UpdateExisting -CleanupOnFailure } catch {}
+            if ($global:deployments -or $global:deletes.Count) { throw 'Collision caused writes' }
+            $failed = $false
+            try { & $env:DEPLOY_LAB_SCRIPT -UpdateExisting } catch { $failed = $true }
+            if (-not $failed -or $global:deployments -ne 1 -or $global:deletes.Count) { throw 'Unsafe failed update' }
+            try { & $env:REMOVE_LAB_SCRIPT -Confirm:$false -CreationId ('a' * 32) } catch {}
+            if ($global:deletes.Count) { throw 'Different run caused deletion' }
             $null = & $env:REMOVE_LAB_SCRIPT -ProjectName 'trifecta-lab' -Confirm:$false 6>&1
             if ($global:deletes.Count -ne 1) {
                 throw "Expected one owned group delete, got $($global:deletes.Count)"
@@ -74,6 +102,7 @@ class PowerShellSafetyTests(unittest.TestCase):
         )
         environment = os.environ.copy()
         environment["REMOVE_LAB_SCRIPT"] = str(ROOT / "scripts" / "Remove-Lab.ps1")
+        environment["DEPLOY_LAB_SCRIPT"] = str(ROOT / "scripts" / "Deploy-Lab.ps1")
         result = subprocess.run(
             ["pwsh", "-NoLogo", "-NoProfile", "-Command", harness],
             capture_output=True,

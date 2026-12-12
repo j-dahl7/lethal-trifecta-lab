@@ -49,6 +49,7 @@ $endpoint = az cosmosdb show `
     --query documentEndpoint `
     --output tsv `
     --only-show-errors
+if ($LASTEXITCODE -ne 0) { throw 'Azure CLI operation failed.' }
 if (-not $endpoint -or $endpoint -notmatch '^https://[^/]+\.documents\.azure\.com(?::\d+)?/?$') {
     throw 'Cosmos DB returned an invalid document endpoint.'
 }
@@ -58,6 +59,7 @@ $accessToken = az account get-access-token `
     --query accessToken `
     --output tsv `
     --only-show-errors
+if ($LASTEXITCODE -ne 0) { throw 'Azure CLI operation failed.' }
 if (-not $accessToken) {
     throw 'Could not acquire a Cosmos DB data-plane token.'
 }
@@ -78,7 +80,7 @@ foreach ($employee in $employees) {
             'x-ms-documentdb-is-upsert' = 'true'
         }
         try {
-            $null = Invoke-RestMethod `
+            $null = Invoke-RestMethod -MaximumRedirection 0 `
                 -Uri $documentsUri `
                 -Method Post `
                 -Headers $headers `
