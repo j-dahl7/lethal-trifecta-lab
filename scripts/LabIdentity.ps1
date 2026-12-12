@@ -4,7 +4,7 @@ function Assert-LabTags {
     $tags = $Resource.tags
     if ($tags.'nlzt-owner' -cne 'lethal-trifecta-lab' -or $tags.project -cne $ProjectName -or
         $tags.environment -cne 'lab' -or $tags.purpose -cne 'lethal-trifecta-demo' -or
-        ($CreationId -and $tags.'nlzt-creation' -cne $CreationId)) {
+        $CreationId -cnotmatch '^[a-f0-9]{32}\z' -or $tags.'nlzt-creation' -cne $CreationId) {
         throw 'Missing or mismatched lab ownership tags.'
     }
 }
@@ -17,6 +17,9 @@ function Get-LabInventory {
     if ($LASTEXITCODE -ne 0 -or $group.id -ne $base -or $group.name -cne $name) {
         throw 'Unexpected resource group identity.'
     }
+    # Read-only callers can check group consistency. Cleanup always supplies
+    # an independently retained deployment ID for both inventory reads.
+    if (-not $CreationId) { $CreationId = [string]$group.tags.'nlzt-creation' }
     Assert-LabTags $group $ProjectName $CreationId
     $resources = az resource list --resource-group $name --subscription $SubscriptionId -o json --only-show-errors | ConvertFrom-Json -NoEnumerate
     if ($LASTEXITCODE -ne 0 -or $resources -isnot [array] -or $resources.Count -ne 9) {

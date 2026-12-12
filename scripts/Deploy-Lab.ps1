@@ -274,6 +274,12 @@ try {
     . (Join-Path $PSScriptRoot 'LabIdentity.ps1')
     $deployedLab = Get-LabInventory $ProjectName $subscriptionId $creationId
     if ($deployedLab.AppName -cne $config['FUNCTION_APP_NAME']) { throw 'Unexpected app identity.' }
+    # Store only the verified run marker. A partial update must never be
+    # mistaken for a complete deployment or replace an earlier receipt.
+    $receipt = Join-Path $LabRoot ".lab-$ProjectName.creation"
+    $temporaryReceipt = "$receipt.tmp-$creationId"
+    [IO.File]::WriteAllText($temporaryReceipt, $creationId)
+    [IO.File]::Move($temporaryReceipt, $receipt, $true)
     $creationVerified = -not $UpdateExisting
     $dcrRuleId = $dcrResult.properties.immutableId
     if ($dcrRuleId -notmatch '^dcr-[A-Za-z0-9-]{8,128}$') {
@@ -333,13 +339,13 @@ try {
     Write-Host "`n=== Deployment Complete ===" -ForegroundColor Green
     Write-Host "Function App URL: $($config['FUNCTION_APP_URL'])" -ForegroundColor Cyan
     Write-Host 'Gate, session, and registry routes require a Function host key.' -ForegroundColor Yellow
-    Write-Host "Cleanup preview: ./scripts/Remove-Lab.ps1 -ProjectName '$ProjectName' -WhatIf"
+    Write-Host "Cleanup preview: ./scripts/Remove-Lab.ps1 -ProjectName '$ProjectName' -CreationId (Get-Content -Raw '.lab-$ProjectName.creation') -WhatIf"
 }
 catch {
     Write-Host "`nDeployment failed: $($_.Exception.Message)" -ForegroundColor Red
     Write-Host 'Azure does not automatically roll back every successfully provisioned resource.' -ForegroundColor Yellow
     if ($creationVerified) {
-        Write-Host "Inspect or preview cleanup with: ./scripts/Remove-Lab.ps1 -ProjectName '$ProjectName' -WhatIf" -ForegroundColor Yellow
+        Write-Host 'Review the saved creation receipt and preview cleanup using the README instructions.' -ForegroundColor Yellow
     }
     if ($CleanupOnFailure -and $creationVerified -and -not $UpdateExisting) {
         Write-Host 'CleanupOnFailure was requested; validating ownership before cleanup.' -ForegroundColor Yellow

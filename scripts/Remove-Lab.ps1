@@ -18,8 +18,8 @@ param(
     [ValidatePattern('^[0-9a-fA-F-]{36}$')]
     [string]$SubscriptionId,
 
-    [Parameter()]
-    [ValidatePattern('^[a-f0-9]{32}$')]
+    [Parameter(Mandatory)]
+    [ValidatePattern('^[a-f0-9]{32}\z')]
     [string]$CreationId,
 
     [switch]$NoWait
@@ -64,6 +64,12 @@ if ($PSCmdlet.ShouldProcess($target, 'Delete fully ownership-validated lab resou
     $null = Get-LabInventory $ProjectName $SubscriptionId $CreationId
     az @arguments
     if ($LASTEXITCODE -ne 0) { throw 'Group deletion failed.' }
+    if (-not $NoWait) {
+        $remaining = az group exists --name $resourceGroupName --subscription $SubscriptionId --output tsv --only-show-errors
+        if ($LASTEXITCODE -ne 0 -or $remaining -isnot [string] -or $remaining -cne 'false') {
+            throw 'Deletion was acknowledged but absence could not be verified. Reconcile before retrying.'
+        }
+    }
     Write-Host "Owned lab resource-group deletion $(if ($NoWait) { 'submitted' } else { 'completed' })." -ForegroundColor Green
 } elseif ($WhatIfPreference) {
     Write-Host 'Cleanup preview complete; no resources were deleted.' -ForegroundColor Green

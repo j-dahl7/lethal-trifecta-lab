@@ -52,21 +52,27 @@ function Invoke-Gate {
     }
 }
 
-try {
-    $health = $null
+function Wait-LabHealth {
+    param([Parameter(Mandatory)][string]$Origin)
     for ($attempt = 1; $attempt -le 18; $attempt++) {
-        $healthResponse = Invoke-WebRequest -MaximumRedirection 0 `
-            -Uri "$FunctionAppUrl/api/health" `
-            -Method Get `
-            -TimeoutSec 60 `
-            -SkipHttpErrorCheck
-        $health = $healthResponse.Content | ConvertFrom-Json
-        if ($healthResponse.StatusCode -eq 200 -and $health.status -eq 'healthy') { break }
-        if ($attempt -eq 18) {
-            throw "Health endpoint did not become ready: $($healthResponse.Content)"
+        try {
+            $healthResponse = Invoke-WebRequest -MaximumRedirection 0 `
+                -Uri "$Origin/api/health" -Method Get -TimeoutSec 10 -SkipHttpErrorCheck -ErrorAction Stop
+            if ($healthResponse.StatusCode -eq 200 -and $healthResponse.Content) {
+                $health = $healthResponse.Content | ConvertFrom-Json -NoEnumerate -ErrorAction Stop
+                if ($health -is [pscustomobject] -and $health.status -is [string] -and
+                    $health.status -ceq 'healthy' -and $health.service -ceq 'trifecta-gate') { return }
+            }
+        } catch {
+            # Cold starts can return empty pages, HTML or transient transport failures.
         }
-        Start-Sleep -Seconds 10
+        if ($attempt -lt 18) { Start-Sleep -Seconds 10 }
     }
+    throw 'Health endpoint did not become ready within the bounded retry period.'
+}
+
+try {
+    Wait-LabHealth -Origin $FunctionAppUrl
 
     $tools = Invoke-RestMethod -MaximumRedirection 0 `
         -Uri "$FunctionAppUrl/api/tools" `
