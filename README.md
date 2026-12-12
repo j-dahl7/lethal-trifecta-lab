@@ -1,3 +1,7 @@
+<p align="center">
+  <a href="https://nineliveszerotrust.com/"><img src="https://raw.githubusercontent.com/j-dahl7/j-dahl7/7f740e91fb563554111dc37f13e59f8d0e969581/assets/nine-lives-banner.png" width="100%" alt="Nine Lives, Zero Trust — Curiosity Verified." /></a>
+</p>
+
 # Lethal Trifecta Gate for AI Agents
 
 An isolated research lab that demonstrates a **Rule of Two** gate: an agent may
@@ -6,7 +10,7 @@ The call that would complete all three is blocked and is not persisted.
 
 This repository does **not** currently have a published companion article at
 `/blog/lethal-trifecta/`; that route does not exist, so this repo is intentionally
-not presented as a companion lab on the Nine Lives Zero Trust Labs page. Useful
+not presented as a companion lab on the Nine Lives, Zero Trust Labs page. Useful
 related material remains linked under [Related resources](#related-resources).
 
 > **Validation boundary (July 25, 2026):** this revision was validated with
@@ -271,7 +275,7 @@ tests/                 Deterministic policy, race, bounds, and safety contracts
 
 ## Related resources
 
-- [Nine Lives Zero Trust](https://nineliveszerotrust.com/)
+- [Nine Lives, Zero Trust](https://nineliveszerotrust.com/)
 - [ZSP Azure Lab](https://github.com/j-dahl7/zsp-azure-lab)
 - [OWASP Top 10 for LLM Applications](https://owasp.org/www-project-top-10-for-large-language-model-applications/)
 - [Azure Cosmos DB Python quickstart](https://learn.microsoft.com/azure/cosmos-db/quickstart-python)
