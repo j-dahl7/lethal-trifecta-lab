@@ -7,6 +7,14 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)]
+    [ValidatePattern('^[a-z0-9][a-z0-9-]{1,18}[a-z0-9]$')]
+    [string]$ProjectName,
+
+    [Parameter(Mandatory)]
+    [ValidatePattern('^[0-9a-fA-F-]{36}$')]
+    [string]$SubscriptionId,
+
+    [Parameter(Mandatory)]
     [ValidatePattern('^https://[^/]+$')]
     [string]$FunctionAppUrl,
 
@@ -15,7 +23,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$FunctionAppUrl = $FunctionAppUrl.TrimEnd('/')
+. (Join-Path $PSScriptRoot 'LabIdentity.ps1')
+Assert-LabOrigin $ProjectName $SubscriptionId $FunctionAppUrl
 $keyPointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($FunctionKey)
 try {
     $plainKey = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($keyPointer)
@@ -29,7 +38,7 @@ finally {
 function Invoke-Gate {
     param([string]$ToolName, [string]$SessionId)
     $body = @{ session_id=$SessionId; tool_name=$ToolName } | ConvertTo-Json -Compress
-    $response = Invoke-WebRequest `
+    $response = Invoke-WebRequest -MaximumRedirection 0 `
         -Uri "$FunctionAppUrl/api/evaluate" `
         -Method Post `
         -Headers $authHeaders `
@@ -46,7 +55,7 @@ function Invoke-Gate {
 try {
     $health = $null
     for ($attempt = 1; $attempt -le 18; $attempt++) {
-        $healthResponse = Invoke-WebRequest `
+        $healthResponse = Invoke-WebRequest -MaximumRedirection 0 `
             -Uri "$FunctionAppUrl/api/health" `
             -Method Get `
             -TimeoutSec 60 `
@@ -59,7 +68,7 @@ try {
         Start-Sleep -Seconds 10
     }
 
-    $tools = Invoke-RestMethod `
+    $tools = Invoke-RestMethod -MaximumRedirection 0 `
         -Uri "$FunctionAppUrl/api/tools" `
         -Method Get `
         -Headers $authHeaders `
@@ -80,7 +89,7 @@ try {
         throw 'Third condition was not blocked with HTTP 403.'
     }
 
-    $session = Invoke-RestMethod `
+    $session = Invoke-RestMethod -MaximumRedirection 0 `
         -Uri "$FunctionAppUrl/api/session/$sessionId" `
         -Method Get `
         -Headers $authHeaders `

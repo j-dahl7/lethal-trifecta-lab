@@ -24,11 +24,15 @@ param demoSecretValue string = newGuid()
 @description('Additional tags for all resources')
 param tags object = {}
 
+@description('Correlation marker used to reject cleanup of a different provisioning run')
+param creationId string = newGuid()
+var labTags = union(tags, { 'nlzt-creation': creationId })
+
 // Resource Group
 resource resourceGroup 'Microsoft.Resources/resourceGroups@2023-07-01' = {
   name: '${projectName}-rg'
   location: location
-  tags: union(tags, {
+  tags: union(labTags, {
     project: projectName
     environment: 'lab'
     purpose: 'lethal-trifecta-demo'
@@ -43,7 +47,7 @@ module monitoring 'modules/monitoring.bicep' = {
   params: {
     projectName: projectName
     location: location
-    tags: tags
+    tags: labTags
   }
 }
 
@@ -56,7 +60,7 @@ module core 'modules/core.bicep' = {
     location: location
     deployerPrincipalId: deployerPrincipalId
     demoSecretValue: demoSecretValue
-    tags: tags
+    tags: labTags
   }
 }
 
@@ -69,7 +73,7 @@ module function 'modules/function.bicep' = {
     location: location
     logAnalyticsWorkspaceId: monitoring.outputs.logAnalyticsWorkspaceId
     cosmosEndpoint: core.outputs.cosmosAccountEndpoint
-    tags: tags
+    tags: labTags
   }
 }
 

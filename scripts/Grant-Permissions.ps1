@@ -36,6 +36,7 @@ $existing = @(
         --output json `
         --only-show-errors | ConvertFrom-Json
 )
+if ($LASTEXITCODE -ne 0) { throw 'Role lookup failed.' }
 
 if ($existing.Count -gt 0) {
     Write-Host "  Permission already granted." -ForegroundColor Green
@@ -51,6 +52,7 @@ for ($attempt = 1; $attempt -le $MaxRetries; $attempt++) {
             --scope $DcrScope `
             --output none `
             --only-show-errors
+        if ($LASTEXITCODE -ne 0) { throw 'Azure CLI operation failed.' }
         Write-Host "  Permission granted." -ForegroundColor Green
         return
     }

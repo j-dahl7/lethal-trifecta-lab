@@ -5,7 +5,7 @@
 
 .DESCRIPTION
     Fails closed if the resource group identity or any top-level resource lacks
-    the immutable lab ownership tags. Use -WhatIf before deletion.
+    the required lab ownership tags. Use -WhatIf before deletion.
 #>
 
 [CmdletBinding(SupportsShouldProcess, ConfirmImpact='High')]
@@ -19,14 +19,18 @@ param(
     [string]$SubscriptionId,
 
     [Parameter()]
+    [ValidatePattern('^[a-f0-9]{32}$')]
+    [string]$CreationId,
+
     [switch]$NoWait
 )
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
-$OwnerMarker = 'lethal-trifecta-lab'
+. (Join-Path $PSScriptRoot 'LabIdentity.ps1')
 $resourceGroupName = "$ProjectName-rg"
 $account = az account show --output json --only-show-errors | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0 -or -not $account.id) { throw 'Subscription discovery failed.' }
 if (-not $SubscriptionId) {
     $SubscriptionId = $account.id
 }
@@ -39,50 +43,13 @@ $exists = az group exists `
     --subscription $SubscriptionId `
     --output tsv `
     --only-show-errors
-if ($exists -ne 'true') {
+if ($LASTEXITCODE -ne 0 -or $exists -notin 'true','false') { throw 'Group lookup failed.' }
+if ($exists -eq 'false') {
     Write-Host "Resource group '$resourceGroupName' does not exist; nothing to remove." -ForegroundColor Yellow
     return
 }
 
-$group = az group show `
-    --name $resourceGroupName `
-    --subscription $SubscriptionId `
-    --output json `
-    --only-show-errors | ConvertFrom-Json
-
-$groupOwned =
-    $group.name -ceq $resourceGroupName -and
-    $group.tags.'nlzt-owner' -ceq $OwnerMarker -and
-    $group.tags.project -ceq $ProjectName -and
-    $group.tags.environment -ceq 'lab' -and
-    $group.tags.purpose -ceq 'lethal-trifecta-demo'
-if (-not $groupOwned) {
-    throw "Refusing cleanup: resource group '$resourceGroupName' does not have the exact lab ownership identity."
-}
-
-$resources = @(
-    az resource list `
-        --resource-group $resourceGroupName `
-        --subscription $SubscriptionId `
-        --output json `
-        --only-show-errors | ConvertFrom-Json
-)
-$topLevelTaggableResources = @(
-    $resources | Where-Object {
-        $providerPath = ($_.id -split '/providers/', 2)[-1]
-        ($providerPath -split '/').Count -eq 3 -and
-        $_.type -ne 'Microsoft.Authorization/roleAssignments'
-    }
-)
-$foreignResources = @(
-    $topLevelTaggableResources | Where-Object {
-        $_.tags.'nlzt-owner' -cne $OwnerMarker -or $_.tags.project -cne $ProjectName
-    }
-)
-if ($foreignResources.Count -gt 0) {
-    $identifiers = ($foreignResources | ForEach-Object { $_.id }) -join ', '
-    throw "Refusing cleanup: the resource group contains unowned or foreign top-level resources: $identifiers"
-}
+$null = Get-LabInventory $ProjectName $SubscriptionId $CreationId
 
 $target = "/subscriptions/$SubscriptionId/resourceGroups/$resourceGroupName"
 if ($PSCmdlet.ShouldProcess($target, 'Delete fully ownership-validated lab resource group')) {
@@ -94,7 +61,9 @@ if ($PSCmdlet.ShouldProcess($target, 'Delete fully ownership-validated lab resou
         '--only-show-errors'
     )
     if ($NoWait) { $arguments += '--no-wait' }
+    $null = Get-LabInventory $ProjectName $SubscriptionId $CreationId
     az @arguments
+    if ($LASTEXITCODE -ne 0) { throw 'Group deletion failed.' }
     Write-Host "Owned lab resource-group deletion $(if ($NoWait) { 'submitted' } else { 'completed' })." -ForegroundColor Green
 } elseif ($WhatIfPreference) {
     Write-Host 'Cleanup preview complete; no resources were deleted.' -ForegroundColor Green

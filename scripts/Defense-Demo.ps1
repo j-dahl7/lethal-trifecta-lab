@@ -7,6 +7,14 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)]
+    [ValidatePattern('^[a-z0-9][a-z0-9-]{1,18}[a-z0-9]$')]
+    [string]$ProjectName,
+
+    [Parameter(Mandatory)]
+    [ValidatePattern('^[0-9a-fA-F-]{36}$')]
+    [string]$SubscriptionId,
+
+    [Parameter(Mandatory)]
     [ValidatePattern('^https://[^/]+$')]
     [string]$FunctionAppUrl,
 
@@ -19,7 +27,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$FunctionAppUrl = $FunctionAppUrl.TrimEnd('/')
+. (Join-Path $PSScriptRoot 'LabIdentity.ps1')
+Assert-LabOrigin $ProjectName $SubscriptionId $FunctionAppUrl
 $keyPointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($FunctionKey)
 try {
     $plainKey = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($keyPointer)
@@ -36,7 +45,7 @@ function Invoke-GateEvaluation {
         [Parameter(Mandatory)][ValidateSet('ALLOW','BLOCK')][string]$ExpectedDecision
     )
     $body = @{ session_id=$SessionId; tool_name=$ToolName } | ConvertTo-Json -Compress
-    $response = Invoke-WebRequest `
+    $response = Invoke-WebRequest -MaximumRedirection 0 `
         -Uri "$FunctionAppUrl/api/evaluate" `
         -Method Post `
         -Headers $authHeaders `
@@ -59,7 +68,7 @@ try {
     Invoke-GateEvaluation -ToolName 'process_document' -ExpectedDecision 'ALLOW'
     Invoke-GateEvaluation -ToolName 'send_http' -ExpectedDecision 'BLOCK'
 
-    $session = Invoke-RestMethod `
+    $session = Invoke-RestMethod -MaximumRedirection 0 `
         -Uri "$FunctionAppUrl/api/session/$SessionId" `
         -Method Get `
         -Headers $authHeaders `
